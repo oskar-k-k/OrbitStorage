@@ -40,6 +40,8 @@ orbit:
   encryption-key: ${ORBIT_ENCRYPTION_KEY}
   local-root: ${ORBIT_LOCAL_ROOT:./data/objects}
   global-budget: ${ORBIT_GLOBAL_BUDGET:107374182400}
+  global-daily-download-bytes: ${ORBIT_GLOBAL_DAILY_DOWNLOAD_BYTES:10737418240}
+  global-monthly-download-bytes: ${ORBIT_GLOBAL_MONTHLY_DOWNLOAD_BYTES:107374182400}
   warning-percent: ${ORBIT_WARNING_PERCENT:80}
   blocking-percent: ${ORBIT_BLOCKING_PERCENT:95}
   max-request-bytes: ${ORBIT_MAX_REQUEST_BYTES:104857600}

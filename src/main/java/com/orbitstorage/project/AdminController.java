@@ -22,6 +22,7 @@ public class AdminController {
     @DeleteMapping("/projects/{id}/keys/{keyId}") @ResponseStatus(HttpStatus.NO_CONTENT)
     public void revoke(@PathVariable UUID id, @PathVariable UUID keyId) { projects.revoke(id,keyId); }
     @GetMapping("/providers") public List<Map<String,Object>> storageTargets() { return providers.storageTargets(); }
+    @PatchMapping("/providers/{id}/billing") public Map<String,Object> billing(@PathVariable UUID id,@Valid @RequestBody ProviderService.UpdateBilling request) { return providers.updateBilling(id,request); }
     @PostMapping("/providers") @ResponseStatus(HttpStatus.CREATED)
     public Map<String,Object> provider(@Valid @RequestBody ProviderService.CreateProvider req) { return providers.create(req); }
 }

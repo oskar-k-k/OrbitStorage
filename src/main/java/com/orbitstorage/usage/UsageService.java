@@ -11,7 +11,8 @@ public class UsageService {
     private final JdbcTemplate db;
     private final ProjectService projects;
     private final OrbitConfig config;
-    public UsageService(JdbcTemplate db,ProjectService projects,OrbitConfig config) { this.db=db; this.projects=projects; this.config=config; }
+    private final com.orbitstorage.quota.DownloadBudgetService downloads;
+    public UsageService(JdbcTemplate db,ProjectService projects,OrbitConfig config,com.orbitstorage.quota.DownloadBudgetService downloads) { this.db=db; this.projects=projects; this.config=config; this.downloads=downloads; }
     public Map<String,Object> project(UUID id) {
         var p=projects.get(id); Map<String,Object> result=new LinkedHashMap<>(p);
         long billable=((Number)p.get("billable_bytes")).longValue(); long reserved=((Number)p.get("reserved_bytes")).longValue();
@@ -19,6 +20,7 @@ public class UsageService {
         result.put("remainingUploadCapacity",Math.max(0,config.blockAt(quota)-billable-reserved));
         result.put("warning",billable+reserved>=quota/100*config.warningPercent);
         result.put("blockingPercent",config.blockingPercent);
+        result.put("downloadBudget",downloads.usage(id));
         result.put("dailyAdmittedBytes",db.queryForObject("SELECT coalesce(sum(bytes),0) FROM upload_days WHERE project_id=? AND day=(now() AT TIME ZONE 'UTC')::date",Long.class,id));
         result.put("dailyUploadHistory",db.queryForList("SELECT day,bytes AS admitted_bytes,successful_bytes AS uploaded_bytes FROM upload_days WHERE project_id=? ORDER BY day DESC LIMIT 90",id));
         result.put("dailyBudgetResetsAt",java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1).atStartOfDay(java.time.ZoneOffset.UTC).toInstant());
@@ -29,6 +31,7 @@ public class UsageService {
     }
     public Map<String,Object> overview() {
         var result=new LinkedHashMap<>(db.queryForMap("SELECT coalesce(sum(stored_bytes),0) AS stored_bytes,coalesce(sum(billable_bytes),0) AS estimated_billable_bytes,coalesce(sum(reserved_bytes),0) AS reserved_bytes,coalesce(sum(file_count),0) AS file_count,coalesce(sum(uploaded_bytes),0) AS uploaded_bytes,coalesce(sum(downloaded_bytes),0) AS observed_download_bytes,coalesce(sum(rate_violations),0) AS rate_violations FROM projects"));
+        result.put("downloadBudget",downloads.globalUsage());
         result.put("globalBudget",config.globalBudget); result.put("blockingPercent",config.blockingPercent); result.put("warningPercent",config.warningPercent);
         long billable=((Number)result.get("estimated_billable_bytes")).longValue(), reserved=((Number)result.get("reserved_bytes")).longValue();
         result.put("remainingUploadCapacity",Math.max(0,config.blockAt(config.globalBudget)-billable-reserved));

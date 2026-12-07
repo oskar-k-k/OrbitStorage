@@ -18,7 +18,8 @@ import io.swagger.v3.oas.annotations.media.Schema;
 @RequestMapping("/api/v1/files")
 public class FileController {
     private final FileService files;
-    public FileController(FileService files) { this.files=files; }
+    private final com.orbitstorage.quota.DownloadBudgetService downloads;
+    public FileController(FileService files, com.orbitstorage.quota.DownloadBudgetService downloads) { this.files=files; this.downloads=downloads; }
     @PostMapping @ResponseStatus(HttpStatus.CREATED)
     @Operation(summary="Upload raw file bytes",description="Requires a positive Content-Length, X-Filename and an allowed Content-Type. Multipart and chunked uploads are not supported.",
         requestBody=@io.swagger.v3.oas.annotations.parameters.RequestBody(content=@Content(mediaType="application/octet-stream",schema=@Schema(type="string",format="binary"))))
@@ -33,6 +34,9 @@ public class FileController {
     }
     @GetMapping("/{fileId}") public void download(@PathVariable UUID fileId,HttpServletResponse response) throws IOException {
         UUID projectId=Access.project("files:read"); var file=files.get(projectId,fileId);
+        // A missing/unavailable file must not create an unbounded provider read.
+        if (!file.status.equals("READY")) throw new com.orbitstorage.common.ApiException(409,"File is not available");
+        downloads.admit(projectId,file.actualSize);
         long observed=0;
         try(var source=files.download(file)) {
             response.setContentType(file.contentType); response.setContentLengthLong(file.actualSize);

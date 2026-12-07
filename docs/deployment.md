@@ -14,7 +14,7 @@ The production workflow is opt-in. Ordinary pushes to `main` run tests and publi
 
    This version is an example; use the next unused version. Never move or reuse a published tag.
 
-3. Watch **Actions → Build and integration tests**. The `deploy` job must be green, including its public HTTPS health check.
+3. Watch **Actions â†’ Build and integration tests**. The `deploy` job must be green, including its public HTTPS health check.
 
 Re-running a successful deployment with the same digest is safe. Older versions are rejected to prevent an older queued workflow from overwriting a newer release. Deployments are serialized without interrupting an active deployment.
 
@@ -66,3 +66,18 @@ There is a brief API interruption during backup and restart. PostgreSQL, the pro
 If startup fails and Flyway migration history is unchanged, the helper restores the previous image and checks health again; the job still fails so the incident is visible. If migrations changed, it does not automatically downgrade the application or restore the database. An administrator must inspect and restore a compatible backup if needed. A failure of the external HTTPS check also fails the job, without rolling back a healthy application merely because DNS or the proxy failed.
 
 The server checkout and host-specific Compose/proxy settings are deliberately not overwritten by releases. Changes to networking, Compose, the deployment helper or other host configuration require a separate administrator update. `ORBIT_IMAGE` remains pinned across ordinary `orbit init` calls. To pause automatic deployment, set `ORBIT_DEPLOY_ENABLED=false` in GitHub.
+
+## WireGuard transport
+
+Production release jobs require environment secret `DEPLOY_WIREGUARD_CONFIG`.
+Use a distinct peer (this installation: `10.77.0.30/32`) with only a route to
+`10.77.0.1/32`. The private key is retained as an encrypted GitHub production
+environment secret until replaced or deleted, separately from operator PC keys.
+The runner writes a root-only temporary configuration and removes it and the
+tunnel in an always-run cleanup step. Revoke the peer on the server and delete
+the secret if this repository should lose VPN access.
+
+SSH connects only to `10.77.0.1`. `ORBIT_DEPLOY_HOST` remains the original
+host-key alias for `ORBIT_DEPLOY_KNOWN_HOSTS`; strict verification is unchanged.
+The existing forced-command `orbit-deploy` key remains required. Public SSH is
+not reopened and there is no fallback. Release-tag protection remains in place.

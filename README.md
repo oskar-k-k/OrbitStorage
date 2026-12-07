@@ -4,7 +4,7 @@ Self-hosted, provider-independent file storage for multiple applications. Java 2
 
 ## Quick start
 
-**Deutsch: [Schritt-für-Schritt-Anleitung](docs/getting-started.de.md)** (Installation, Hetzner, erstes Projekt, Datei-Test, Updates und Backups).
+**Deutsch: [Schritt-fÃƒÂ¼r-Schritt-Anleitung](docs/getting-started.de.md)** (Installation, Hetzner, erstes Projekt, Datei-Test, Updates und Backups).
 
 Requirements: **Docker with Compose** (running) and **Python 3.10+**. No host Java installation or Python packages are needed. Run commands from the repository on the machine hosting OrbitStorage.
 
@@ -15,7 +15,7 @@ git clone https://github.com/oskar-k-k/OrbitStorage.git
 cd OrbitStorage
 ```
 
-Normal installation pulls the versioned image `ghcr.io/oskar-k-k/orbitstorage:0.1.1` from GitHub Container Registry. Published images currently target Linux AMD64 (on Windows, use Docker Desktop with Linux containers). Source builds are optional.
+Normal installation pulls the versioned image `ghcr.io/oskar-k-k/orbitstorage:0.1.2` from GitHub Container Registry. Published images currently target Linux AMD64 (on Windows, use Docker Desktop with Linux containers). Source builds are optional.
 
 **1. Start OrbitStorage.** This creates only the service configuration and containers. No storage targets, projects or project keys are created, and no bucket details are requested.
 
@@ -236,3 +236,52 @@ Start with one application replica and PostgreSQL. Durable quotas/rates also pro
 At your TLS proxy, set a request-body limit no higher than `ORBIT_MAX_REQUEST_BYTES`, request/header/idle timeouts, a connection limit, and an unauthenticated request rate limit. The service limits authenticated uploads and container memory; edge limits protect against connection-level abuse. Do not allow other processes to mutate the local object directory or replace directories with symlinks. Back up data before upgrades. `docker compose down` preserves volumes; `down -v` deletes them.
 
 See [architecture](docs/architecture.md), [contributing](CONTRIBUTING.md) and [security](SECURITY.md). Licensed under Apache-2.0.
+
+## Download cost guard and billing correction
+
+Downloads require a project read key and reserve the **whole object size before
+opening the provider stream**. PostgreSQL admission accounting uses the global
+capacity lock, so concurrent requests, restarts and multiple replicas cannot
+overspend a period's budget. Rejected requests return HTTP 429 with Retry-After.
+Daily periods reset at UTC midnight; monthly periods reset at the UTC calendar
+month boundary. The limits are independent of the upload blocking percentage.
+
+Defaults per project: `dailyDownloadBytes=1073741824` (1 GiB),
+`monthlyDownloadBytes=10737418240` (10 GiB). Both can be set on project creation
+or changed through the existing admin project PATCH. Global defaults are
+`ORBIT_GLOBAL_DAILY_DOWNLOAD_BYTES=10737418240` (10 GiB) and
+`ORBIT_GLOBAL_MONTHLY_DOWNLOAD_BYTES=107374182400` (100 GiB).
+Usage endpoints expose `downloadBudget` with admitted bytes and UTC reset times;
+the existing `downloaded_bytes` remains an observed-transfer counter.
+
+Admission is deliberately conservative: failed/interrupted transfers and HEAD
+requests admitted through the download handler consume the full object size.
+Deletion does not refund traffic. V2 initializes the current day's budget from
+each project's existing lifetime observed-download counter because historical
+transfer timestamps were not stored. It may temporarily overcount old use;
+it never silently resets known historical usage to zero. Counters live in the
+database and survive restarts. A provider outage can exhaust availability before
+the budget resets. A budget blocks downloads, never deletes objects.
+
+These are application limits, not a Hetzner account spending cap. They cover
+transfers admitted through OrbitStorage, not direct bucket access, unrelated
+applications, protocol overhead or stolen provider/admin credentials. Keep the
+bucket private and its credentials restricted. Upstream applications must pass
+429 through rather than substitute an unmetered direct-provider fallback.
+
+Hetzner endpoints ending in `.your-objectstorage.com` enforce a minimum billable
+object size of 64,000 bytes (64 kB) on provider creation and billing updates.
+Other providers retain their explicitly configured floor. For existing providers,
+an administrator can call `PATCH /api/v1/admin/providers/{id}/billing` with
+`{"minimumBillableBytes":64000}`. This locks admission, updates every tracked
+file's billable size and rebuilds project billable/reserved totals in one
+transaction. It preserves actual bytes, files and upload history, is idempotent,
+and refuses the change while uploads or cleanup are active (HTTP 409).
+Existing usage may exceed a quota after correction; subsequent uploads then
+remain blocked until capacity is available. It is still an estimate: object
+metadata, versions and objects created outside OrbitStorage may be billed too.
+See https://docs.hetzner.com/storage/object-storage/overview/ for provider billing.
+
+Deploy with a PostgreSQL backup first. V2 is additive and does not change file
+contents. Retain the old image for an application rollback; do not remove the
+new tables or roll back observed counters to bypass budget enforcement.

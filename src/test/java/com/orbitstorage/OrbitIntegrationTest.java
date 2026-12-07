@@ -56,7 +56,7 @@ class OrbitIntegrationTest {
     @BeforeEach void resetDatabase() { db.execute("TRUNCATE providers CASCADE"); }
     UUID project(long quota,long max,long daily,int rate,int concurrency) {
         UUID provider=(UUID)providers.create(new ProviderService.CreateProvider("local","LOCAL",0,null)).get("id");
-        return (UUID)projects.create(new ProjectService.CreateProject("test",provider,quota,max,daily,rate,concurrency,Set.of("text/plain"))).get("id");
+        return (UUID)projects.create(new ProjectService.CreateProject("test",provider,quota,max,daily,rate,concurrency,Set.of("text/plain"),null,null)).get("id");
     }
     String key(UUID project,String... permissions) { return (String)projects.createKey(project,new ProjectService.CreateKey(Set.of(permissions),null)).get("key"); }
     HttpResponse<byte[]> request(String method,String path,String key,byte[] body,String type,String filename) throws Exception {
@@ -112,6 +112,112 @@ class OrbitIntegrationTest {
         assertEquals(200,request("GET","/actuator/health",null,null,null,null).statusCode());
         assertEquals(200,request("GET","/v3/api-docs",ADMIN,null,null,null).statusCode());
     }
+    @Autowired com.orbitstorage.quota.DownloadBudgetService downloads;
+    @Autowired org.springframework.transaction.support.TransactionTemplate transactions;
+
+    @Test void downloadBudgetBlocksBeforeStreamingAndSurvivesFreshService() throws Exception {
+        UUID project=project(1000,100,1000,20,2);
+        db.update("UPDATE projects SET daily_download_bytes=10,monthly_download_bytes=100 WHERE id=?",project);
+        String key=key(project,"files:read","files:write","usage:read","files:delete");
+        var upload=request("POST",path(),key,"hello".getBytes(),"text/plain","hello.txt");
+        String id=(String)body(upload).get("id");
+        assertEquals(200,request("GET",path()+"/"+id,key,null,null,null).statusCode());
+        assertEquals(200,request("GET",path()+"/"+id,key,null,null,null).statusCode());
+        var blocked=request("GET",path()+"/"+id,key,null,null,null);
+        assertEquals(429,blocked.statusCode()); assertTrue(blocked.headers().firstValue("Retry-After").isPresent());
+        assertEquals(200,request("GET",path()+"/"+id+"/metadata",key,null,null,null).statusCode());
+        assertEquals(10,db.queryForObject("SELECT sum(admitted_bytes) FROM download_days WHERE project_id=?",Long.class,project));
+        var fresh=new com.orbitstorage.quota.DownloadBudgetService(db,transactions,1000,1000);
+        assertEquals(429,assertThrows(ApiException.class,() -> fresh.admit(project,1)).status);
+        assertTrue(body(request("GET","/api/v1/usage",key,null,null,null)).containsKey("downloadBudget"));
+        assertEquals(204,request("DELETE",path()+"/"+id,key,null,null,null).statusCode());
+        assertEquals(429,assertThrows(ApiException.class,() -> fresh.admit(project,1)).status);
+    }
+    @Test void simultaneousDownloadsCannotOverspendAndGlobalBudgetsCoverAllProjects() throws Exception {
+        UUID a=project(1000,100,1000,20,2),b=project(1000,100,1000,20,2);
+        var budget=new com.orbitstorage.quota.DownloadBudgetService(db,transactions,10,100);
+        var start=new CountDownLatch(1);
+        try(var executor=Executors.newFixedThreadPool(8)) {
+            var futures=new ArrayList<Future<Boolean>>();
+            for(int i=0;i<8;i++) { UUID project=i%2==0?a:b; futures.add(executor.submit(() -> {
+                start.await(); try { budget.admit(project,6); return true; }
+                catch(ApiException ex) { assertEquals(429,ex.status); return false; }
+            })); }
+            start.countDown(); int admitted=0;
+            for(var future:futures) if(future.get(20,TimeUnit.SECONDS)) admitted++;
+            assertEquals(1,admitted);
+        }
+        assertEquals(6,db.queryForObject("SELECT sum(admitted_bytes) FROM download_days",Long.class));
+        var monthly=new com.orbitstorage.quota.DownloadBudgetService(db,transactions,100,10);
+        assertTrue(assertThrows(ApiException.class,() -> monthly.admit(b,5)).getMessage().contains("Monthly"));
+    }
+    @Test void projectMonthlyLimitAndPeriodBoundariesAreEnforced() {
+        UUID project=project(1000,100,1000,20,2);
+        db.update("UPDATE projects SET daily_download_bytes=100,monthly_download_bytes=10 WHERE id=?",project);
+        db.update("INSERT INTO download_days(project_id,day,admitted_bytes) VALUES (?,((now() AT TIME ZONE 'UTC')::date - interval '1 month')::date,1000)",project);
+        downloads.admit(project,6);
+        assertTrue(assertThrows(ApiException.class,() -> downloads.admit(project,5)).getMessage().contains("Monthly"));
+        assertEquals(6,((Number)downloads.usage(project).get("monthlyAdmittedBytes")).longValue());
+        // A previous-day transfer still counts in this month, but not today.
+        db.update("DELETE FROM download_days WHERE project_id=?",project);
+        db.update("UPDATE projects SET monthly_download_bytes=100,daily_download_bytes=6 WHERE id=?",project);
+        db.update("INSERT INTO download_days(project_id,day,admitted_bytes) VALUES (?,(now() AT TIME ZONE 'UTC')::date-1,6)",project);
+        downloads.admit(project,6);
+        assertEquals(6,((Number)downloads.usage(project).get("dailyAdmittedBytes")).longValue());
+        assertEquals(429,assertThrows(ApiException.class,() -> downloads.admit(project,1)).status);
+    }
+    @Test void failedProviderReadStillConsumesAdmissionBudget() throws Exception {
+        UUID project=project(1000,100,1000,20,2);
+        db.update("UPDATE projects SET daily_download_bytes=5 WHERE id=?",project);
+        String key=key(project,"files:read","files:write");
+        var upload=request("POST",path(),key,"hello".getBytes(),"text/plain","hello.txt");
+        UUID id=UUID.fromString((String)body(upload).get("id"));
+        var record=files.get(project,id);
+        providers.get(record.providerId).delete(record.objectKey);
+        assertEquals(503,request("GET",path()+"/"+id,key,null,null,null).statusCode());
+        assertEquals(429,request("GET",path()+"/"+id,key,null,null,null).statusCode());
+        assertEquals(5,db.queryForObject("SELECT sum(admitted_bytes) FROM download_days WHERE project_id=?",Long.class,project));
+    }
+    @Test void billingCorrectionRecountsExistingFilesWithoutDeletingThem() throws Exception {
+        UUID project=project(1000000,100,1000,20,2);
+        String key=key(project,"files:write","files:read");
+        var upload=request("POST",path(),key,new byte[]{1},"text/plain","small.txt");
+        UUID id=UUID.fromString((String)body(upload).get("id"));
+        UUID provider=files.get(project,id).providerId;
+        var reservation=quotas.reserve(project,1,"pending.txt","text/plain");
+        assertEquals(409,assertThrows(ApiException.class,() -> providers.updateBilling(provider,new ProviderService.UpdateBilling(64000L))).status);
+        quotas.cancel(reservation.id());
+        var patched=request("PATCH","/api/v1/admin/providers/"+provider+"/billing",ADMIN,json.writeValueAsBytes(Map.of("minimumBillableBytes",64000)),"application/json",null);
+        assertEquals(200,patched.statusCode());
+        assertEquals(64000,((Number)projects.get(project).get("billable_bytes")).longValue());
+        assertEquals(1,((Number)projects.get(project).get("stored_bytes")).longValue());
+        assertEquals(64000,db.queryForObject("SELECT billable_size FROM files WHERE id=?",Long.class,id));
+        providers.updateBilling(provider,new ProviderService.UpdateBilling(64000L));
+        assertEquals(64000,((Number)projects.get(project).get("billable_bytes")).longValue());
+        assertEquals(200,request("GET",path()+"/"+id,key,null,null,null).statusCode());
+        assertEquals(403,request("PATCH","/api/v1/admin/providers/"+provider+"/billing",key,json.writeValueAsBytes(Map.of("minimumBillableBytes",0)),"application/json",null).statusCode());
+        var s3=new ProviderService.S3Config("https://nbg1.your-objectstorage.com","nbg1","test","fake","fake",true);
+        var hetzner=providers.create(new ProviderService.CreateProvider("hetzner","S3",0,s3));
+        assertEquals(64000,((Number)hetzner.get("minimumBillableBytes")).longValue());
+        assertEquals(64000,((Number)providers.updateBilling((UUID)hetzner.get("id"),new ProviderService.UpdateBilling(0L)).get("minimumBillableBytes")).longValue());
+    }
+    @Test void migrationPreservesObservedTransfersAndAddsSafeDefaults() throws Exception {
+        String schema="upgrade_"+UUID.randomUUID().toString().replace("-","");
+        var flyway=org.flywaydb.core.Flyway.configure().dataSource(POSTGRES.getJdbcUrl(),POSTGRES.getUsername(),POSTGRES.getPassword()).schemas(schema).defaultSchema(schema);
+        flyway.target("1").load().migrate();
+        try(var connection=java.sql.DriverManager.getConnection(POSTGRES.getJdbcUrl(),POSTGRES.getUsername(),POSTGRES.getPassword());var statement=connection.createStatement()) {
+            statement.execute("SET search_path TO "+schema);
+            UUID provider=UUID.randomUUID(),project=UUID.randomUUID();
+            statement.execute("INSERT INTO providers(id,name,kind,encrypted_config,minimum_billable_bytes) VALUES ('"+provider+"','old','LOCAL','{}',0)");
+            statement.execute("INSERT INTO projects(id,name,provider_id,storage_assignment_id,quota_bytes,max_file_bytes,daily_upload_bytes,uploads_per_minute,concurrent_uploads,allowed_types,downloaded_bytes) VALUES ('"+project+"','old','"+provider+"','"+UUID.randomUUID()+"',1000,100,1000,20,2,'text/plain',123)");
+            flyway.target("2").load().migrate();
+            try(var rs=statement.executeQuery("SELECT p.daily_download_bytes,p.monthly_download_bytes,d.admitted_bytes FROM projects p JOIN download_days d ON d.project_id=p.id")) {
+                assertTrue(rs.next()); assertEquals(1073741824L,rs.getLong(1)); assertEquals(10737418240L,rs.getLong(2)); assertEquals(123,rs.getLong(3));
+            }
+            statement.execute("SET search_path TO public"); statement.execute("DROP SCHEMA "+schema+" CASCADE");
+        }
+    }
+
     @Test void uploadLimitsRateAndDailyBudget() throws Exception {
         UUID project=project(1000,10,15,20,2); String write=key(project,"files:write","files:delete");
         assertEquals(413,request("POST",path(),write,new byte[11],"text/plain","a.txt").statusCode());

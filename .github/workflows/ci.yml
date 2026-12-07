@@ -69,6 +69,24 @@ jobs:
       group: orbitstorage-production
       cancel-in-progress: false
     steps:
+      - name: Connect to the deployment VPN
+        env:
+          WIREGUARD_CONFIG: ${{ secrets.DEPLOY_WIREGUARD_CONFIG }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$WIREGUARD_CONFIG" ]] || { echo "::error::Missing deployment VPN configuration"; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wireguard-tools
+          sudo install -m 600 /dev/null /etc/wireguard/wg-deploy.conf
+          printf '%s\n' "$WIREGUARD_CONFIG" | sudo tee /etc/wireguard/wg-deploy.conf > /dev/null
+          sudo wg-quick up wg-deploy
+          for attempt in {1..15}; do
+            if timeout 2 bash -c '</dev/tcp/10.77.0.1/22'; then exit 0; fi
+            sleep 2
+          done
+          echo "::error::Server SSH port is not reachable through WireGuard"
+          exit 1
       - name: Deploy the tested image by digest
         env:
           DEPLOY_KEY: ${{ secrets.ORBIT_DEPLOY_SSH_KEY }}
@@ -91,9 +109,9 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > "$key"
           printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
           ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$hosts" -o HostKeyAlias="$DEPLOY_HOST" \
             -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
-            "orbit-deploy@$DEPLOY_HOST" "deploy $RELEASE_TAG $IMAGE_DIGEST $REVISION"
+            "orbit-deploy@10.77.0.1" "deploy $RELEASE_TAG $IMAGE_DIGEST $REVISION"
       - name: Check public HTTPS endpoint
         env:
           HEALTH_URL: ${{ vars.ORBIT_HEALTH_URL }}
@@ -102,3 +120,9 @@ jobs:
           curl --fail --silent --show-error --retry 5 --retry-all-errors \
             --connect-timeout 10 --max-time 30 "$HEALTH_URL" | \
             python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "UP"'
+      - name: Disconnect the deployment VPN
+        if: always()
+        shell: bash
+        run: |
+          if sudo wg show wg-deploy > /dev/null 2>&1; then sudo wg-quick down wg-deploy; fi
+          sudo rm -f /etc/wireguard/wg-deploy.conf

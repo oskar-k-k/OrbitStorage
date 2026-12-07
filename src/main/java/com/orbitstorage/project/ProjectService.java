@@ -15,11 +15,13 @@ public class ProjectService {
     public record CreateProject(@NotBlank @Size(max=120) String name, @NotNull UUID providerId,
         @Positive long quotaBytes, @Positive Long maxFileBytes, @Positive Long dailyUploadBytes,
         @Min(1) @Max(10000) Integer uploadsPerMinute, @Min(1) @Max(50) Integer concurrentUploads,
-        @NotEmpty @Size(max=100) Set<@NotBlank @Size(max=200) String> allowedTypes) {}
+        @NotEmpty @Size(max=100) Set<@NotBlank @Size(max=200) String> allowedTypes,
+        @Positive Long dailyDownloadBytes, @Positive Long monthlyDownloadBytes) {}
     public record UpdateProject(@Size(min=1,max=120) String name, @Positive Long quotaBytes,
         @Positive Long maxFileBytes, @Positive Long dailyUploadBytes,
         @Min(1) @Max(10000) Integer uploadsPerMinute, @Min(1) @Max(50) Integer concurrentUploads,
-        @Size(min=1,max=100) Set<@NotBlank @Size(max=200) String> allowedTypes) {}
+        @Size(min=1,max=100) Set<@NotBlank @Size(max=200) String> allowedTypes,
+        @Positive Long dailyDownloadBytes, @Positive Long monthlyDownloadBytes) {}
     public record CreateKey(@NotEmpty Set<String> permissions, Instant expiresAt, UUID requestId) {
         public CreateKey(Set<String> permissions, Instant expiresAt) { this(permissions,expiresAt,null); }
     }
@@ -41,9 +43,10 @@ public class ProjectService {
         if (max > config.maxRequestBytes) throw new ApiException(400,"Project file limit exceeds global request limit");
         validateTypes(req.allowedTypes());
         UUID id = UUID.randomUUID();
-        db.update("INSERT INTO projects(id,name,provider_id,storage_assignment_id,quota_bytes,max_file_bytes,daily_upload_bytes,uploads_per_minute,concurrent_uploads,allowed_types) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        db.update("INSERT INTO projects(id,name,provider_id,storage_assignment_id,quota_bytes,max_file_bytes,daily_upload_bytes,uploads_per_minute,concurrent_uploads,allowed_types,daily_download_bytes,monthly_download_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             id,req.name(),req.providerId(),UUID.randomUUID(),req.quotaBytes(),max,req.dailyUploadBytes()==null?209715200:req.dailyUploadBytes(),
-            req.uploadsPerMinute()==null?20:req.uploadsPerMinute(),req.concurrentUploads()==null?2:req.concurrentUploads(),String.join(",",req.allowedTypes()));
+            req.uploadsPerMinute()==null?20:req.uploadsPerMinute(),req.concurrentUploads()==null?2:req.concurrentUploads(),String.join(",",req.allowedTypes()),
+            req.dailyDownloadBytes()==null?1073741824L:req.dailyDownloadBytes(),req.monthlyDownloadBytes()==null?10737418240L:req.monthlyDownloadBytes());
         return get(id);
     }
     @Transactional public Map<String,Object> update(UUID id, UpdateProject req) {
@@ -51,8 +54,8 @@ public class ProjectService {
         if (db.queryForList("SELECT id FROM projects WHERE id=? FOR UPDATE",id).isEmpty()) throw new ApiException(404,"Project not found");
         if (req.maxFileBytes()!=null && req.maxFileBytes()>config.maxRequestBytes) throw new ApiException(400,"Project file limit exceeds global request limit");
         if (req.allowedTypes()!=null) validateTypes(req.allowedTypes());
-        db.update("UPDATE projects SET name=coalesce(?,name),quota_bytes=coalesce(?,quota_bytes),max_file_bytes=coalesce(?,max_file_bytes),daily_upload_bytes=coalesce(?,daily_upload_bytes),uploads_per_minute=coalesce(?,uploads_per_minute),concurrent_uploads=coalesce(?,concurrent_uploads),allowed_types=coalesce(?,allowed_types) WHERE id=?",
-            req.name(),req.quotaBytes(),req.maxFileBytes(),req.dailyUploadBytes(),req.uploadsPerMinute(),req.concurrentUploads(),req.allowedTypes()==null?null:String.join(",",req.allowedTypes()),id);
+        db.update("UPDATE projects SET name=coalesce(?,name),quota_bytes=coalesce(?,quota_bytes),max_file_bytes=coalesce(?,max_file_bytes),daily_upload_bytes=coalesce(?,daily_upload_bytes),uploads_per_minute=coalesce(?,uploads_per_minute),concurrent_uploads=coalesce(?,concurrent_uploads),allowed_types=coalesce(?,allowed_types),daily_download_bytes=coalesce(?,daily_download_bytes),monthly_download_bytes=coalesce(?,monthly_download_bytes) WHERE id=?",
+            req.name(),req.quotaBytes(),req.maxFileBytes(),req.dailyUploadBytes(),req.uploadsPerMinute(),req.concurrentUploads(),req.allowedTypes()==null?null:String.join(",",req.allowedTypes()),req.dailyDownloadBytes(),req.monthlyDownloadBytes(),id);
         return get(id);
     }
     public Map<String,Object> createKey(UUID id, CreateKey req) {

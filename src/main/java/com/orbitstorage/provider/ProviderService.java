@@ -36,10 +36,35 @@ public class ProviderService {
             if (uri.getHost() == null || !java.util.Set.of("http","https").contains(uri.getScheme()) || uri.getUserInfo()!=null || uri.getQuery()!=null)
                 throw new ApiException(400, "Invalid S3 endpoint");
         }
+        long minimum=minimumFor(request.kind(),request.s3(),request.minimumBillableBytes());
         UUID id = UUID.randomUUID();
         String encrypted = crypto.encrypt(request.kind().equals("LOCAL") ? "{}" : json.writeValueAsString(request.s3()));
-        db.update("INSERT INTO providers(id,name,kind,encrypted_config,minimum_billable_bytes) VALUES (?,?,?,?,?)", id, request.name(), request.kind(), encrypted, request.minimumBillableBytes());
-        return Map.of("id",id,"name",request.name(),"kind",request.kind(),"minimumBillableBytes",request.minimumBillableBytes());
+        db.update("INSERT INTO providers(id,name,kind,encrypted_config,minimum_billable_bytes) VALUES (?,?,?,?,?)", id, request.name(), request.kind(), encrypted, minimum);
+        return Map.of("id",id,"name",request.name(),"kind",request.kind(),"minimumBillableBytes",minimum);
+    }
+    public record UpdateBilling(@NotNull @Min(0) Long minimumBillableBytes) {}
+    private long minimumFor(String kind,S3Config s3,long requested) {
+        // Hetzner documents a 64 kB minimum, i.e. 64,000 decimal bytes.
+        if (kind.equals("S3") && s3!=null && s3.endpoint()!=null) {
+            String host=java.net.URI.create(s3.endpoint()).getHost();
+            if (host!=null && host.toLowerCase(java.util.Locale.ROOT).endsWith(".your-objectstorage.com")) return Math.max(64000,requested);
+        }
+        return requested;
+    }
+    @org.springframework.transaction.annotation.Transactional
+    public Map<String,Object> updateBilling(UUID id,UpdateBilling request) {
+        db.queryForObject("SELECT id FROM capacity_lock WHERE id=1 FOR UPDATE",Integer.class);
+        var rows=db.queryForList("SELECT kind,encrypted_config FROM providers WHERE id=? FOR UPDATE",id);
+        if (rows.isEmpty()) throw new ApiException(404,"Storage target not found");
+        if (db.queryForObject("SELECT count(*) FROM files WHERE provider_id=? AND status IN ('UPLOADING','CLEANUP')",Long.class,id)>0)
+            throw new ApiException(409,"Wait for active uploads and cleanup before changing billing accounting");
+        var row=rows.getFirst();
+        S3Config s3=row.get("kind").equals("S3") ? json.readValue(crypto.decrypt((String)row.get("encrypted_config")),S3Config.class) : null;
+        long minimum=minimumFor((String)row.get("kind"),s3,request.minimumBillableBytes());
+        db.update("UPDATE providers SET minimum_billable_bytes=? WHERE id=?",minimum,id);
+        int count=db.update("UPDATE files SET billable_size=greatest(actual_size,?) WHERE provider_id=?",minimum,id);
+        db.update("UPDATE projects p SET billable_bytes=coalesce((SELECT sum(f.billable_size) FROM files f WHERE f.project_id=p.id AND f.status IN ('READY','MISSING','DELETING')),0),reserved_bytes=coalesce((SELECT sum(f.billable_size) FROM files f WHERE f.project_id=p.id AND f.status IN ('UPLOADING','CLEANUP')),0) WHERE p.provider_id=?",id);
+        return Map.of("id",id,"minimumBillableBytes",minimum,"recalculatedFiles",count);
     }
     public StorageProvider get(UUID id) {
         return adapters.computeIfAbsent(id, providerId -> {
